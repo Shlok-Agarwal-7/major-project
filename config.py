@@ -4,7 +4,9 @@ from typing import List, Tuple
 
 @dataclass
 class EnvConfig:
-    world_size: float = 5.0
+    world_size: float = 7.0
+    """Margin used for border-camping detection (distance from world edges)."""
+    target_boundary_margin: float = 0.6
     dt: float = 0.1
     max_steps: int = 200
     agent_radius: float = 0.25
@@ -13,6 +15,12 @@ class EnvConfig:
     max_speed_target: float = 0.6
     max_neighbors: int = 3
     max_obstacles_visible: int = 3
+    # Sub-steps per env step so movement is resolved incrementally; prevents passing through obstacles.
+    num_substeps: int = 5
+    # Severe penalty when an agent hits an obstacle (bump).
+    obstacle_collision_penalty: float = 10.0
+    # Penalty when velocity direction flips (oscillation/jitter).
+    jitter_penalty: float = 0.25
 
 
 @dataclass
@@ -59,7 +67,7 @@ class TrainingConfig:
     total_episodes: int = 50_000
     warmup_steps: int = 1000
     eval_interval: int = 200
-    checkpoint_interval: int = 1000
+    checkpoint_interval: int = 500
     advancement_threshold: float = 0.7
     advancement_window: int = 100
     target_warmup_episodes: int = 300

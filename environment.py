@@ -26,7 +26,10 @@ class PursuitEvasionEnv:
         self.cfg = config or EnvConfig()
         self.num_pursuers = num_pursuers
         self.num_targets = num_targets
+        # templates passed from the curriculum define radii/count; positions will be
+        # randomized fresh on each reset so obstacles move between episodes.
         self.obstacles: List[Obstacle] = obstacles or []
+        self._obstacle_radii: List[float] = [ob.radius for ob in self.obstacles]
         self.ocean_current = np.array(ocean_current, dtype=np.float32)
 
         self.pursuer_obs_dim = self._compute_pursuer_obs_dim()
@@ -40,6 +43,9 @@ class PursuitEvasionEnv:
         self.target_vel: np.ndarray = np.zeros((num_targets, 2), dtype=np.float32)
         self.active_targets: np.ndarray = np.ones(num_targets, dtype=bool)
         self.step_count: int = 0
+        # For jitter penalty: previous applied velocities (actions) per agent.
+        self._prev_pursuer_vel: np.ndarray = np.zeros((num_pursuers, 2), dtype=np.float32)
+        self._prev_target_vel: np.ndarray = np.zeros((num_targets, 2), dtype=np.float32)
 
     # ------------------------------------------------------------------
     # Observation dimension helpers
@@ -69,6 +75,14 @@ class PursuitEvasionEnv:
         self.active_targets = np.ones(self.num_targets, dtype=bool)
         self.pursuer_vel = np.zeros((self.num_pursuers, 2), dtype=np.float32)
         self.target_vel = np.zeros((self.num_targets, 2), dtype=np.float32)
+        self._prev_pursuer_vel = np.zeros((self.num_pursuers, 2), dtype=np.float32)
+        self._prev_target_vel = np.zeros((self.num_targets, 2), dtype=np.float32)
+
+        # Regenerate obstacles at random locations each episode (same radii/count).
+        if self._obstacle_radii:
+            self.obstacles = self._generate_random_obstacles(self._obstacle_radii)
+        else:
+            self.obstacles = []
 
         margin = self.cfg.agent_radius * 2
         hi = self.cfg.world_size - margin
@@ -125,18 +139,37 @@ class PursuitEvasionEnv:
             if j >= 0 and self.active_targets[j]:
                 old_dists[i] = self._dist(self.pursuer_pos[i], self.target_pos[j])
 
-        # apply dynamics  (action + ocean_current) * dt
+        # apply dynamics with sub-stepping so agents cannot pass through obstacles
         self.pursuer_vel = pursuer_actions.copy()
         self.target_vel = target_actions.copy()
+        dt = self.cfg.dt
+        n_sub = max(1, getattr(self.cfg, "num_substeps", 1))
+        disp_p = (pursuer_actions + self.ocean_current) * (dt / n_sub)
+        disp_t = (target_actions + self.ocean_current) * (dt / n_sub)
 
-        self.pursuer_pos += (pursuer_actions + self.ocean_current) * dt
-        for j in range(self.num_targets):
-            if self.active_targets[j]:
-                self.target_pos[j] += (target_actions[j] + self.ocean_current) * dt
+        bumped_pursuer = np.zeros(self.num_pursuers, dtype=bool)
+        bumped_target = np.zeros(self.num_targets, dtype=bool)
 
-        # clamp to world bounds
-        self.pursuer_pos = np.clip(self.pursuer_pos, 0.0, self.cfg.world_size)
-        self.target_pos = np.clip(self.target_pos, 0.0, self.cfg.world_size)
+        for _ in range(n_sub):
+            for i in range(self.num_pursuers):
+                new_pos, hit = self._clip_move_to_obstacles(
+                    self.pursuer_pos[i].copy(), disp_p[i]
+                )
+                self.pursuer_pos[i] = new_pos
+                if hit:
+                    bumped_pursuer[i] = True
+            for j in range(self.num_targets):
+                if not self.active_targets[j]:
+                    continue
+                new_pos, hit = self._clip_move_to_obstacles(
+                    self.target_pos[j].copy(), disp_t[j]
+                )
+                self.target_pos[j] = new_pos
+                if hit:
+                    bumped_target[j] = True
+            # clamp to world bounds each substep
+            self.pursuer_pos = np.clip(self.pursuer_pos, 0.0, self.cfg.world_size)
+            self.target_pos = np.clip(self.target_pos, 0.0, self.cfg.world_size)
 
         # --- compute rewards ---
         p_rewards = np.full(self.num_pursuers, -0.01, dtype=np.float32)
@@ -156,13 +189,33 @@ class PursuitEvasionEnv:
                 self.active_targets[j] = False
                 captured_this_step.append(j)
 
-        # obstacle collisions
+        # obstacle collisions: very bad reward when hunters/targets bump into obstacles
+        penalty = getattr(self.cfg, "obstacle_collision_penalty", 10.0)
         for i in range(self.num_pursuers):
-            if self._collides_with_obstacle(self.pursuer_pos[i]):
-                p_rewards[i] -= 2.0
+            if bumped_pursuer[i]:
+                p_rewards[i] -= penalty
         for j in range(self.num_targets):
-            if self.active_targets[j] and self._collides_with_obstacle(self.target_pos[j]):
-                t_rewards[j] -= 2.0
+            if self.active_targets[j] and bumped_target[j]:
+                t_rewards[j] -= penalty
+
+        # jitter/oscillation penalty: penalize rapid direction reversal
+        jitter = getattr(self.cfg, "jitter_penalty", 0.25)
+        for i in range(self.num_pursuers):
+            if np.linalg.norm(self._prev_pursuer_vel[i]) > 1e-6 and np.linalg.norm(pursuer_actions[i]) > 1e-6:
+                dot = float(np.dot(pursuer_actions[i], self._prev_pursuer_vel[i]))
+                if dot < -0.2:
+                    p_rewards[i] -= jitter
+        for j in range(self.num_targets):
+            if not self.active_targets[j]:
+                continue
+            if np.linalg.norm(self._prev_target_vel[j]) > 1e-6 and np.linalg.norm(target_actions[j]) > 1e-6:
+                dot = float(np.dot(target_actions[j], self._prev_target_vel[j]))
+                if dot < -0.2:
+                    t_rewards[j] -= jitter
+
+        # store velocities for next step's jitter check
+        self._prev_pursuer_vel = pursuer_actions.copy()
+        self._prev_target_vel = target_actions.copy()
 
         # agent-agent collisions (pursuer-pursuer)
         for i in range(self.num_pursuers):
@@ -170,6 +223,25 @@ class PursuitEvasionEnv:
                 if self._dist(self.pursuer_pos[i], self.pursuer_pos[k]) < 2 * self.cfg.agent_radius:
                     p_rewards[i] -= 0.1
                     p_rewards[k] -= 0.1
+
+        # strong border-camping penalty for both pursuers and targets
+        margin = self.cfg.target_boundary_margin
+        ws = self.cfg.world_size
+        if margin > 0.0:
+            for i in range(self.num_pursuers):
+                x, y = self.pursuer_pos[i]
+                dist_edge = min(x, ws - x, y, ws - y)
+                if dist_edge < margin:
+                    # up to roughly -1.0 per step when hugging the wall
+                    scale = (margin - dist_edge) / margin
+                    p_rewards[i] -= 0.5 + 0.5 * scale
+            for j in range(self.num_targets):
+                if not self.active_targets[j]:
+                    continue
+                x, y = self.target_pos[j]
+                dist_edge = min(x, ws - x, y, ws - y)
+                if dist_edge < margin:
+                    t_rewards[j] -= 0.5 + 0.5 * ((margin - dist_edge) / margin)
 
         # delta-distance shaping: reward closing the gap to assigned target
         for i in range(self.num_pursuers):
@@ -237,7 +309,8 @@ class PursuitEvasionEnv:
         ob_dists = [
             (self._dist(self.pursuer_pos[idx], ob.center), ob) for ob in self.obstacles
         ]
-        ob_dists.sort()
+        # sort strictly by distance; ignore obstacle object to avoid comparison errors
+        ob_dists.sort(key=lambda x: x[0])
         for o_i, (_, ob) in enumerate(ob_dists[: c.max_obstacles_visible]):
             rel = (ob.center - self.pursuer_pos[idx]) / ws
             obs_obs[o_i * 3: o_i * 3 + 2] = rel
@@ -274,7 +347,8 @@ class PursuitEvasionEnv:
         ob_dists = [
             (self._dist(self.target_pos[idx], ob.center), ob) for ob in self.obstacles
         ]
-        ob_dists.sort()
+        # sort strictly by distance; ignore obstacle object to avoid comparison errors
+        ob_dists.sort(key=lambda x: x[0])
         for o_i, (_, ob) in enumerate(ob_dists[: c.max_obstacles_visible]):
             rel = (ob.center - self.target_pos[idx]) / ws
             obs_obs[o_i * 3: o_i * 3 + 2] = rel
@@ -298,6 +372,108 @@ class PursuitEvasionEnv:
             if self._dist(pos, ob.center) < ob.radius + self.cfg.agent_radius:
                 return True
         return False
+
+    def _collides_with_obstacle_list(
+        self, pos: np.ndarray, obstacles: List[Obstacle], extra_margin: float = 0.0
+    ) -> bool:
+        """Collision test against an arbitrary obstacle list (used during spawning)."""
+        for ob in obstacles:
+            if self._dist(pos, ob.center) < ob.radius + self.cfg.agent_radius + extra_margin:
+                return True
+        return False
+
+    def _generate_random_obstacles(self, radii: List[float]) -> List[Obstacle]:
+        """Spawn obstacles with given radii at random, non-overlapping positions."""
+        obstacles: List[Obstacle] = []
+        ws = self.cfg.world_size
+        margin = self.cfg.agent_radius * 2
+        for r in radii:
+            lo = r + margin
+            hi = ws - r - margin
+            for _ in range(200):
+                cx, cy = np.random.uniform(lo, hi, size=2).astype(np.float32)
+                pos = np.array([cx, cy], dtype=np.float32)
+                if not self._collides_with_obstacle_list(pos, obstacles):
+                    obstacles.append(Obstacle(cx, cy, r))
+                    break
+        return obstacles
+
+    def _segment_circle_intersection(
+        self,
+        seg_start: np.ndarray,
+        seg_end: np.ndarray,
+        center: np.ndarray,
+        radius: float,
+    ) -> Optional[float]:
+        """
+        Return the smallest t in (0, 1] such that seg_start + t*(seg_end - seg_start)
+        lies on the circle (center, radius). Returns None if no hit in [0, 1].
+        So the agent moving from seg_start to seg_end hits the circle at t.
+        """
+        D = seg_end - seg_start
+        O = seg_start - center
+        a = float(np.dot(D, D)) + 1e-12
+        b = 2.0 * float(np.dot(O, D))
+        c = float(np.dot(O, O)) - radius * radius
+        disc = b * b - 4 * a * c
+        if disc < 0:
+            return None
+        sqrt_d = np.sqrt(disc)
+        t1 = (-b - sqrt_d) / (2 * a)
+        t2 = (-b + sqrt_d) / (2 * a)
+        # First hit (entry) is the smaller t in (0, 1]
+        candidates = [t for t in (t1, t2) if 0 < t <= 1]
+        return float(min(candidates)) if candidates else None
+
+    def _clip_move_to_obstacles(
+        self, start: np.ndarray, displacement: np.ndarray
+    ) -> Tuple[np.ndarray, bool]:
+        """
+        Clip the move from start by displacement so the agent cannot pass through
+        any obstacle. Returns (new_position, hit_obstacle).
+        Movement is physically blocked at the first obstacle boundary encountered.
+        """
+        current = start.copy()
+        if self._collides_with_obstacle(current):
+            current = self._push_out_of_obstacles(current)
+        desired = current + displacement
+        best_t = 1.0
+        hit = False
+        for ob in self.obstacles:
+            R = ob.radius + self.cfg.agent_radius
+            t = self._segment_circle_intersection(current, desired, ob.center, R)
+            if t is not None and 0 < t < best_t:
+                best_t = t
+                hit = True
+        new_pos = current + best_t * (desired - current)
+        return new_pos.astype(np.float32), hit
+
+    def _push_out_of_obstacles(self, pos: np.ndarray) -> np.ndarray:
+        """Move position to the nearest point outside all obstacles."""
+        pos = pos.copy()
+        max_iter = 16
+        for _ in range(max_iter):
+            if not self._collides_with_obstacle(pos):
+                return pos
+            # push out of the deepest-penetrated obstacle
+            best_ob = None
+            best_pen = -1.0
+            for ob in self.obstacles:
+                d = pos - ob.center
+                dist = np.linalg.norm(d) + 1e-8
+                boundary = ob.radius + self.cfg.agent_radius
+                if dist < boundary:
+                    pen = boundary - dist
+                    if pen > best_pen:
+                        best_pen = pen
+                        best_ob = ob
+            if best_ob is None:
+                return pos
+            d = pos - best_ob.center
+            dist = np.linalg.norm(d) + 1e-8
+            boundary = best_ob.radius + self.cfg.agent_radius
+            pos = best_ob.center + (d / dist) * boundary
+        return pos
 
     @staticmethod
     def _clamp_speed(actions: np.ndarray, max_speed: float) -> np.ndarray:

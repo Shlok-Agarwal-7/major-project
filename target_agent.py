@@ -52,6 +52,9 @@ class TargetTD3Agent:
             num_agents=1,
             obs_dim=obs_dim,
         )
+        # Action smoothing to reduce oscillation
+        self._prev_actions = None  # list of (num_targets, action_dim), set on first call
+        self._action_smoothing = 0.55
 
     # ------------------------------------------------------------------
     # Action selection
@@ -69,7 +72,15 @@ class TargetTD3Agent:
         return np.clip(action, -1.0, 1.0).astype(np.float32)
 
     def select_actions(self, observations: List[np.ndarray], explore: bool = True) -> np.ndarray:
-        return np.array([self.select_action(obs, explore) for obs in observations])
+        actions = np.array([self.select_action(obs, explore) for obs in observations])
+        n = len(actions)
+        if self._prev_actions is None or len(self._prev_actions) != n:
+            self._prev_actions = np.zeros((n, self.action_dim), dtype=np.float32)
+        alpha = self._action_smoothing
+        actions = (alpha * self._prev_actions + (1.0 - alpha) * actions).astype(np.float32)
+        actions = np.clip(actions, -1.0, 1.0)
+        self._prev_actions = actions.copy()
+        return actions
 
     # ------------------------------------------------------------------
     # Buffer interaction

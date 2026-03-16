@@ -13,7 +13,7 @@ class MATD3Agent:
     Multi-Agent Twin Delayed DDPG (MATD3) for pursuers.
 
     Uses a shared actor (parameter sharing across all pursuers) and
-    twin centralized critics that take joint observations and joint actions
+    twin centralized critics that take joiznt observations and joint actions
     (CTDE paradigm).
     """
 
@@ -50,6 +50,10 @@ class MATD3Agent:
         self.critic1_optimizer = torch.optim.Adam(self.critic1.parameters(), lr=config.critic_lr)
         self.critic2_optimizer = torch.optim.Adam(self.critic2.parameters(), lr=config.critic_lr)
 
+        # Action smoothing to reduce oscillation (EMA of actions over time)
+        self._prev_actions = np.zeros((num_agents, action_dim), dtype=np.float32)
+        self._action_smoothing = 0.55  # blend: 0.55 * prev + 0.45 * new
+
     # ------------------------------------------------------------------
     # Action selection
     # ------------------------------------------------------------------
@@ -67,8 +71,13 @@ class MATD3Agent:
         return np.clip(action, -1.0, 1.0).astype(np.float32)
 
     def select_actions(self, observations: List[np.ndarray], explore: bool = True) -> np.ndarray:
-        """Select actions for all pursuers."""
+        """Select actions for all pursuers, with smoothing to reduce oscillation."""
         actions = np.array([self.select_action(obs, explore) for obs in observations])
+        # Exponential moving average to smooth actions and reduce jitter
+        alpha = self._action_smoothing
+        actions = (alpha * self._prev_actions + (1.0 - alpha) * actions).astype(np.float32)
+        actions = np.clip(actions, -1.0, 1.0)
+        self._prev_actions = actions.copy()
         return actions
 
     # ------------------------------------------------------------------

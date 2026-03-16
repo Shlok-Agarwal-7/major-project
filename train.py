@@ -37,7 +37,15 @@ def main():
 
     config = Config()
     config.training.seed = args.seed
-    config.training.device = args.device
+
+    # Select device. On this machine, only CPU is available: Intel HD Graphics
+    # is not supported by PyTorch as a training backend, so we gracefully
+    # fall back to CPU if CUDA is requested but unavailable.
+    if args.device == "cuda" and not torch.cuda.is_available():
+        print("CUDA is not available on this system; falling back to CPU.")
+        config.training.device = "cpu"
+    else:
+        config.training.device = args.device
     if args.episodes is not None:
         config.training.total_episodes = args.episodes
 
