@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from typing import Dict, List, Optional
 
-from config import Config, CurriculumStage
+from config import Config, CurriculumStage, stage_obstacle_radii
 from environment import PursuitEvasionEnv, Obstacle
 from auction import compute_assignment
 from matd3_agent import MATD3Agent
@@ -163,9 +163,7 @@ class Trainer:
         self._rebuild_env(stage)
 
     def _rebuild_env(self, stage: CurriculumStage):
-        obstacles = [
-            Obstacle(cx, cy, r) for cx, cy, r in stage.obstacle_configs
-        ]
+        obstacles = [Obstacle(0.0, 0.0, r) for r in stage_obstacle_radii(stage)]
         self.env = PursuitEvasionEnv(
             num_pursuers=stage.num_pursuers,
             num_targets=stage.num_targets,

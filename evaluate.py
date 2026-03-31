@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 from matplotlib.patches import Circle, FancyArrowPatch
 
-from config import Config
+from config import Config, stage_obstacle_radii
 from environment import PursuitEvasionEnv, Obstacle
 from auction import compute_assignment
 from matd3_agent import MATD3Agent
@@ -56,8 +56,10 @@ def run_eval_episode(env, pursuer_agent, target_agent, max_speed_p, max_speed_t)
             collisions += 1
 
         frames.append({
+            "step": steps,
             "pursuer_pos": env.pursuer_pos.copy(),
             "target_pos": env.target_pos.copy(),
+            "obstacle_centers": np.stack([ob.center for ob in env.obstacles], axis=0) if env.obstacles else np.zeros((0, 2), dtype=np.float32),
             "active_targets": env.active_targets.copy(),
             "assignment": dict(assignment),
         })
@@ -91,21 +93,53 @@ def animate_episode(frames, env, save_path=None):
     ax.set_xlabel("x")
     ax.set_ylabel("y")
 
-    # draw obstacles
-    for ob in env.obstacles:
-        circle = Circle(ob.center, ob.radius, color="gray", alpha=0.5)
-        ax.add_patch(circle)
+    # current field overlay (animated)
+    grid_n = 24
+    X0, Y0, U0, V0 = env.sample_current_field(grid_n, t_sim=0.0)
+    S0 = np.sqrt(U0 * U0 + V0 * V0)
+    vmax = max(float(S0.max()) * 1.2, 0.04)
+    current_im = ax.imshow(
+        S0,
+        extent=[0, ws, 0, ws],
+        origin="lower",
+        cmap="Blues",
+        alpha=0.28,
+        vmin=0.0,
+        vmax=vmax,
+        zorder=0,
+        aspect="equal",
+    )
+    q_stride = max(1, grid_n // 12)
+    current_qv = ax.quiver(
+        X0[::q_stride, ::q_stride],
+        Y0[::q_stride, ::q_stride],
+        U0[::q_stride, ::q_stride],
+        V0[::q_stride, ::q_stride],
+        color="#1e3799",
+        alpha=0.55,
+        width=0.004,
+        angles="xy",
+        scale_units="xy",
+        scale=None,
+        zorder=1,
+    )
 
-    # draw ocean current arrow (background)
-    cur = env.ocean_current
-    if np.linalg.norm(cur) > 1e-6:
-        cx, cy = ws / 2, ws / 2
-        scale = ws * 0.3 / (np.linalg.norm(cur) + 1e-8)
-        ax.annotate(
-            "", xy=(cx + cur[0] * scale, cy + cur[1] * scale), xytext=(cx, cy),
-            arrowprops=dict(arrowstyle="->", color="deepskyblue", lw=2, alpha=0.4),
-        )
-        ax.text(cx, cy - 0.5, "current", ha="center", fontsize=8, color="deepskyblue", alpha=0.6)
+    # draw obstacles
+    lethal_extra = float(getattr(env.cfg, "obstacle_lethal_extra", 0.0))
+    obstacle_patches = []
+    for ob in env.obstacles:
+        kill_r = float(ob.radius) + float(env.cfg.agent_radius) + lethal_extra
+        circle = Circle(ob.center, kill_r, color="gray", alpha=0.5)
+        ax.add_patch(circle)
+        obstacle_patches.append(circle)
+
+    mode = str(env.cfg.ocean_current_model).lower()
+    ax.text(
+        ws * 0.02, ws * 0.96, f"water: {mode}",
+        fontsize=8, color="#2d3436", va="top", ha="left",
+        bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#bdc3c7", alpha=0.85),
+        zorder=8,
+    )
 
     # draw world boundary
     ax.plot([0, ws, ws, 0, 0], [0, 0, ws, ws, 0], "k-", lw=1.5)
@@ -147,8 +181,18 @@ def animate_episode(frames, env, save_path=None):
         f = frames[frame_idx]
         pp = f["pursuer_pos"]
         tp = f["target_pos"]
+        ob_centers = f.get("obstacle_centers")
         active = f["active_targets"]
         asgn = f["assignment"]
+        t_sim = float(f.get("step", frame_idx + 1)) * env.cfg.dt
+        _, _, U, V = env.sample_current_field(grid_n, t_sim=t_sim)
+        S = np.sqrt(U * U + V * V)
+        current_im.set_data(S)
+        current_qv.set_UVC(U[::q_stride, ::q_stride], V[::q_stride, ::q_stride])
+        if ob_centers is not None:
+            for oi, patch in enumerate(obstacle_patches):
+                if oi < len(ob_centers):
+                    patch.center = (float(ob_centers[oi, 0]), float(ob_centers[oi, 1]))
 
         pursuer_dots.set_data(pp[:, 0], pp[:, 1])
 
@@ -215,7 +259,7 @@ def main():
     curriculum.load_state_dict(state["curriculum"])
     stage = curriculum.current_stage
 
-    obstacles = [Obstacle(cx, cy, r) for cx, cy, r in stage.obstacle_configs]
+    obstacles = [Obstacle(0.0, 0.0, r) for r in stage_obstacle_radii(stage)]
     env = PursuitEvasionEnv(
         num_pursuers=stage.num_pursuers,
         num_targets=stage.num_targets,

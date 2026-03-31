@@ -21,7 +21,7 @@ import matplotlib.animation as animation
 from matplotlib.patches import Circle, FancyArrow
 from matplotlib.lines import Line2D
 
-from config import Config
+from config import Config, stage_obstacle_radii
 from environment import PursuitEvasionEnv, Obstacle
 from auction import compute_assignment
 from matd3_agent import MATD3Agent
@@ -69,6 +69,7 @@ def run_and_record(env, pursuer_agent, target_agent, cfg):
             "target_pos": env.target_pos.copy(),
             "pursuer_vel": env.pursuer_vel.copy(),
             "target_vel": env.target_vel.copy(),
+            "obstacle_centers": np.stack([ob.center for ob in env.obstacles], axis=0) if env.obstacles else np.zeros((0, 2), dtype=np.float32),
             "active_targets": env.active_targets.copy(),
             "assignment": dict(assignment),
             "captured_this_step": list(info["captured_this_step"]),
@@ -80,6 +81,7 @@ def run_and_record(env, pursuer_agent, target_agent, cfg):
             "done": done,
             "all_captured": info["all_captured"],
             "timeout": info["timeout"],
+            "obstacle_abort": info.get("obstacle_abort", False),
         })
 
         p_obs = next_p_obs
@@ -129,22 +131,53 @@ def build_animation(all_episode_frames, env, cfg, fps=12):
     # world boundary
     ax_game.plot([0, ws, ws, 0, 0], [0, 0, ws, ws, 0], "k-", lw=2)
 
-    # obstacles
-    for ob in env.obstacles:
-        c = Circle(ob.center, ob.radius, fc="#95a5a6", ec="#7f8c8d", lw=1.5, alpha=0.6, zorder=2)
-        ax_game.add_patch(c)
+    # current field overlay (animated)
+    grid_n = 24
+    X0, Y0, U0, V0 = env.sample_current_field(grid_n, t_sim=0.0)
+    S0 = np.sqrt(U0 * U0 + V0 * V0)
+    vmax = max(float(S0.max()) * 1.2, 0.04)
+    current_im = ax_game.imshow(
+        S0,
+        extent=[0, ws, 0, ws],
+        origin="lower",
+        cmap="Blues",
+        alpha=0.28,
+        vmin=0.0,
+        vmax=vmax,
+        zorder=0,
+        aspect="equal",
+    )
+    q_stride = max(1, grid_n // 12)
+    current_qv = ax_game.quiver(
+        X0[::q_stride, ::q_stride],
+        Y0[::q_stride, ::q_stride],
+        U0[::q_stride, ::q_stride],
+        V0[::q_stride, ::q_stride],
+        color="#1e3799",
+        alpha=0.55,
+        width=0.004,
+        angles="xy",
+        scale_units="xy",
+        scale=None,
+        zorder=1,
+    )
 
-    # ocean current arrow
-    cur = env.ocean_current
-    if np.linalg.norm(cur) > 1e-6:
-        scale = ws * 0.25 / (np.linalg.norm(cur) + 1e-8)
-        cx, cy = ws * 0.15, ws * 0.15
-        ax_game.annotate(
-            "", xy=(cx + cur[0] * scale, cy + cur[1] * scale), xytext=(cx, cy),
-            arrowprops=dict(arrowstyle="-|>", color="#74b9ff", lw=2.5, alpha=0.5),
-            zorder=1,
-        )
-        ax_game.text(cx, cy - 0.25, "current", ha="center", fontsize=7, color="#74b9ff", alpha=0.7)
+    # obstacles
+    lethal_extra = float(getattr(env.cfg, "obstacle_lethal_extra", 0.0))
+    obstacle_patches = []
+    for ob in env.obstacles:
+        kill_r = float(ob.radius) + float(env.cfg.agent_radius) + lethal_extra
+        c = Circle(ob.center, kill_r, fc="#95a5a6", ec="#7f8c8d", lw=1.5, alpha=0.6, zorder=2)
+        ax_game.add_patch(c)
+        obstacle_patches.append(c)
+
+    mode = str(cfg.env.ocean_current_model).lower()
+    ax_game.text(
+        ws * 0.02, ws * 0.96, f"water: {mode}",
+        fontsize=8, color="#2d3436", va="top", ha="left",
+        bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#bdc3c7", alpha=0.85),
+        zorder=8,
+    )
 
     # trail storage
     trail_len = 20
@@ -208,8 +241,15 @@ def build_animation(all_episode_frames, env, cfg, fps=12):
         ep = f["episode"]
         pp = f["pursuer_pos"]
         tp = f["target_pos"]
+        ob_centers = f.get("obstacle_centers")
         active = f["active_targets"]
         asgn = f["assignment"]
+
+        t_sim = float(f["step"]) * cfg.env.dt
+        _, _, U, V = env.sample_current_field(grid_n, t_sim=t_sim)
+        S = np.sqrt(U * U + V * V)
+        current_im.set_data(S)
+        current_qv.set_UVC(U[::q_stride, ::q_stride], V[::q_stride, ::q_stride])
 
         # clear trails on episode change
         if ep != prev_episode[0]:
@@ -224,10 +264,17 @@ def build_animation(all_episode_frames, env, cfg, fps=12):
                 fc.remove()
             flash_circles.clear()
 
+        if ob_centers is not None:
+            for oi, patch in enumerate(obstacle_patches):
+                if oi < len(ob_centers):
+                    patch.center = (float(ob_centers[oi, 0]), float(ob_centers[oi, 1]))
+
         # title
         status = ""
         if f.get("_freeze"):
-            if f["all_captured"]:
+            if f.get("obstacle_abort"):
+                status = " -- OBSTACLE (HUNT ENDED)"
+            elif f["all_captured"]:
                 status = " -- ALL CAPTURED"
             elif f["timeout"]:
                 status = " -- TIMEOUT"
@@ -302,7 +349,9 @@ def build_animation(all_episode_frames, env, cfg, fps=12):
             f"  Targets   {f['t_reward_step']:+.3f}\n"
         )
         if f.get("_freeze"):
-            if f["all_captured"]:
+            if f.get("obstacle_abort"):
+                txt += "\nRESULT: OBSTACLE CONTACT\n  Hunt ended"
+            elif f["all_captured"]:
                 txt += f"\nRESULT: ALL CAPTURED\n  in {f['step']} steps"
             else:
                 txt += f"\nRESULT: TIMEOUT\n  {captured_count}/{n_t} captured"
@@ -333,7 +382,7 @@ def main():
     curriculum.load_state_dict(state["curriculum"])
     stage = curriculum.current_stage
 
-    obstacles = [Obstacle(cx, cy, r) for cx, cy, r in stage.obstacle_configs]
+    obstacles = [Obstacle(0.0, 0.0, r) for r in stage_obstacle_radii(stage)]
     env = PursuitEvasionEnv(
         num_pursuers=stage.num_pursuers,
         num_targets=stage.num_targets,
@@ -372,7 +421,10 @@ def main():
     all_episode_frames = []
     for ep in range(1, args.episodes + 1):
         frames = run_and_record(env, pursuer_agent, target_agent, config)
-        result = "CAPTURED" if frames[-1]["all_captured"] else "TIMEOUT"
+        if frames[-1].get("obstacle_abort"):
+            result = "OBSTACLE"
+        else:
+            result = "CAPTURED" if frames[-1]["all_captured"] else "TIMEOUT"
         caps = frames[-1]["captures_so_far"]
         steps = frames[-1]["step"]
         pr = frames[-1]["cumulative_p_reward"]
