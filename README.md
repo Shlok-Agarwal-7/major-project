@@ -117,6 +117,37 @@ python visualize_training.py
 
 Reads `checkpoints/training_log.json` and plots pursuer reward, target reward, capture rate, and episode length over time. Marks curriculum stage transitions.
 
+### Animate Training Results
+
+```bash
+# Save an animated GIF of the training curves
+python animate_training_results.py
+
+# Choose an output file
+python animate_training_results.py --save training_results.gif
+
+# Show the animation interactively when supported
+python animate_training_results.py --show
+```
+
+The animation reads `checkpoints/training_log.json`, progressively reveals the training curves, and includes legends for capture rate, rewards, episode length, and curriculum stage.
+
+### Brownian Motion Animation (Matplotlib)
+
+```bash
+# Default: 3D Brownian animation to MP4
+python brownian_motion.py
+
+# 2D animation with custom output
+python brownian_motion.py --dims 2 --output Brownian2D.mp4
+
+# Save as GIF (does not require ffmpeg)
+python brownian_motion.py --output Brownian.gif --fps 18
+
+# If ffmpeg is not on PATH, pass explicit location
+python brownian_motion.py --ffmpeg-path C:\\FFmpeg\\bin\\ffmpeg.exe
+```
+
 ## File Descriptions
 
 | File | Description |
