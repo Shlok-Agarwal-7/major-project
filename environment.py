@@ -327,9 +327,10 @@ class PursuitEvasionEnv:
         base = self.ocean_current * float(getattr(self.cfg, "ocean_current_scale", 1.0))
         strength = float(np.linalg.norm(base)) + 1e-8
         vec *= strength * float(getattr(self.cfg, "random_ocean_strength_scale", 0.42))
-        return vec.astype(np.float32)
+        return (vec + base.astype(np.float64)).astype(np.float32)
 
     def _advect_obstacles_with_ocean(self, sub_dt: float) -> None:
+        """Move obstacle centers with the local ocean velocity (same field as agents)."""
         if not self.obstacles or sub_dt <= 0.0 or not bool(getattr(self.cfg, "obstacle_float_enabled", True)):
             return
         c = self.cfg

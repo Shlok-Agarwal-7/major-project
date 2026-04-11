@@ -64,7 +64,6 @@ def main():
     print(f"  Episodes     : {config.training.total_episodes}")
     print(f"  Stages       : {len(config.training.curriculum_stages)}")
     print("=" * 60)
-
     trainer.train()
     trainer.save_checkpoint("final_checkpoint.pt")
 

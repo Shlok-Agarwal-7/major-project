@@ -32,14 +32,17 @@ class EnvConfig:
     random_ocean_phase_noise: float = 0.07
     random_ocean_grad_cap: float = 1.2
     random_ocean_strength_scale: float = 0.42
+    # When mean ocean_current is ~0, eddy strength still scales from this floor so water (and floating obstacles) moves.
+    random_ocean_strength_floor: float = 0.12
     ocean_rng_seed: Optional[int] = None
     movement_entropy_bins: int = 8
     obstacle_lethal_extra: float = 0.04
     obstacle_min_separation: float = 0.1
     obstacle_float_enabled: bool = True
-    obstacle_current_coupling: float = 0.9
-    obstacle_drift_speed_scale: float = 1.05
-    obstacle_drift_smoothing: float = 0.35
+    # Match local water velocity u_water(x); 1.0 = same advection as agents' current term.
+    obstacle_current_coupling: float = 1.0
+    obstacle_drift_speed_scale: float = 1.0
+    obstacle_drift_smoothing: float = 0.55
     obstacle_max_speed: float = 1.6
     obstacle_swept_samples: int = 7
     obstacle_touch_epsilon: float = 1e-5
